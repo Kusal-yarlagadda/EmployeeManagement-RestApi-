@@ -1,158 +1,322 @@
 package com.spring.service;
 
-
-import com.spring.apierrorresponse.ResourceNotFoundException;
-import com.spring.entity.Employee;
 import java.util.List;
-import java.util.Map;
-import java.util.Optional;
 
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.CachePut;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.cache.annotation.Caching;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-
+import com.spring.apierrorresponse.DuplicateResourceException;
+import com.spring.apierrorresponse.ResourceNotFoundException;
+import com.spring.dto.EmployeePatchDTO;
+import com.spring.dto.EmployeeRequestDTO;
+import com.spring.dto.EmployeeResponseDTO;
+import com.spring.dto.EmployeeV2ResponseDTO;
+import com.spring.entity.Employee;
+import com.spring.mapper.EmployeeMapper;
 import com.spring.repository.EmployeeRepository;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import lombok.extern.slf4j.Slf4j;
 
+@Slf4j
 @Service
 public class EmployeeService {
-	
-	@Autowired
-	EmployeeRepository employeeRepository;
-	
-	public Employee saveEmployeeData(Employee employee) {
-		Employee emp = employeeRepository.save(employee);
-		return emp;
+
+	private final EmployeeRepository employeeRepository;
+	private final EmployeeMapper employeeMapper;
+	private final Counter employeesCreatedCounter;
+
+	public EmployeeService(
+			EmployeeRepository employeeRepository,
+			EmployeeMapper employeeMapper,
+			MeterRegistry meterRegistry) {
+		this.employeeRepository = employeeRepository;
+		this.employeeMapper = employeeMapper;
+		this.employeesCreatedCounter = Counter.builder("employees.created.count")
+				.description("Total number of employees created")
+				.register(meterRegistry);
 	}
-	
-	
-	public List<Employee> saveAllEmployeeData(List<Employee> employee) {
-		List<Employee> emp = employeeRepository.saveAll(employee);
-		return emp;
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
+	public EmployeeResponseDTO saveEmployeeData(EmployeeRequestDTO request) {
+		if (employeeRepository.existsByEmail(request.getEmail())) {
+			throw new DuplicateResourceException("Employee with email '" + request.getEmail() + "' already exists");
+		}
+		Employee saved = employeeRepository.saveAndFlush(employeeMapper.toEntity(request));
+		employeesCreatedCounter.increment();
+		log.info("Created employee id={} email={}", saved.getId(), saved.getEmail());
+		return employeeMapper.toResponseDTO(saved);
 	}
-	
-	public List<Employee> getAllEmployeeData(){
-		List<Employee> emps = employeeRepository.findAll();
-		return emps;
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeById", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
+	public List<EmployeeResponseDTO> saveAllEmployeeData(List<EmployeeRequestDTO> requests) {
+		for (EmployeeRequestDTO req : requests) {
+			if (employeeRepository.existsByEmail(req.getEmail())) {
+				throw new DuplicateResourceException("Employee with email '" + req.getEmail() + "' already exists");
+			}
+		}
+		List<Employee> entities = requests.stream().map(employeeMapper::toEntity).toList();
+		List<Employee> saved = employeeRepository.saveAllAndFlush(entities);
+		employeesCreatedCounter.increment(saved.size());
+		log.info("Bulk created {} employees", saved.size());
+		return saved.stream().map(employeeMapper::toResponseDTO).toList();
 	}
-	
-	public Optional<Employee> getEmployeeById(Long id){
-		Optional<Employee> optionalEmp = employeeRepository.findById(id);
-		return optionalEmp;
+
+	@Transactional(readOnly = true)
+	@Cacheable(value = "employees", key = "'page:' + #pageable.pageNumber + ':' + #pageable.pageSize + ':' + #pageable.sort")
+	public Page<EmployeeResponseDTO> getAllEmployeeData(Pageable pageable) {
+		log.debug("Fetching employees page={} size={}", pageable.getPageNumber(), pageable.getPageSize());
+		return employeeRepository.findAll(pageable).map(employeeMapper::toResponseDTO);
 	}
-	
-	public List<Employee> getEmployeeByName(String name){
-		List<Employee> optEmpName = employeeRepository.findByName(name); 
-		return optEmpName;
+
+	@Transactional(readOnly = true)
+	public Page<EmployeeV2ResponseDTO> getAllEmployeeDataV2(Pageable pageable) {
+		log.debug("Fetching v2 employees page={} size={}", pageable.getPageNumber(), pageable.getPageSize());
+		return employeeRepository.findAll(pageable).map(employeeMapper::toV2ResponseDTO);
 	}
-	
-	public Optional<Employee> getEmployeeByEmail(String email){
-		Optional<Employee> getEmpEmail = employeeRepository.findByEmail(email);
-		return getEmpEmail;
+
+	@Transactional(readOnly = true)
+	@Cacheable(value = "employeeById", key = "#id")
+	public EmployeeResponseDTO getEmployeeById(Long id) {
+		log.debug("Fetching employee id={} from database", id);
+		Employee emp = employeeRepository.findById(id)
+				.orElseThrow(() -> new ResourceNotFoundException("Employee with id " + id + " not found"));
+		return employeeMapper.toResponseDTO(emp);
 	}
-	
-	public List<Employee> getEmployeeByDept(String dept){
-		List<Employee> getEmpDept = employeeRepository.findByDept(dept);
-		return getEmpDept;
+
+	@Transactional(readOnly = true)
+	public EmployeeV2ResponseDTO getEmployeeByIdV2(Long id) {
+		Employee emp = employeeRepository.findById(id)
+				.orElseThrow(() -> new ResourceNotFoundException("Employee with id " + id + " not found"));
+		return employeeMapper.toV2ResponseDTO(emp);
 	}
-	
-	public List<Employee> getEmployeeGender(String gender){
-		List<Employee> getEmpGender = employeeRepository.findByGender(gender);
-		return getEmpGender;
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeByName(String name) {
+		return employeeRepository.findByName(name).stream().map(employeeMapper::toResponseDTO).toList();
 	}
-	
-	public List<Employee> getEmployeeByDeptAndGender(String dept, String gender){
-		List<Employee> getEmpDeptAndGender = employeeRepository.findByDeptAndGender(dept, gender);
-		return getEmpDeptAndGender;
+
+	@Transactional(readOnly = true)
+	@Cacheable(value = "employeeByEmail", key = "#email")
+	public EmployeeResponseDTO getEmployeeByEmail(String email) {
+		Employee emp = employeeRepository.findByEmail(email)
+				.orElseThrow(() -> new ResourceNotFoundException("Employee with email '" + email + "' not found"));
+		return employeeMapper.toResponseDTO(emp);
 	}
-	
-	public List<Employee> getEmployeeByDeptOrGender(String dept, String gender){
-		List<Employee> getEmpDeptOrGender = employeeRepository.findByDeptOrGender(dept, gender);
-		return getEmpDeptOrGender;
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeByDept(String dept) {
+		return employeeRepository.findByDept(dept).stream().map(employeeMapper::toResponseDTO).toList();
 	}
-	
-	public List<Employee> getEmployeeMaxMin(double minSalary, double maxSalary){
-		List<Employee> getEmpMaxMin = employeeRepository.findBySalaryBetween(minSalary, maxSalary);
-		return getEmpMaxMin;
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeGender(String gender) {
+		return employeeRepository.findByGender(gender).stream().map(employeeMapper::toResponseDTO).toList();
 	}
-	
-	public List<Employee> getEmployeeSalaryGreaterThan(double Salary){
-		List<Employee> getEmpSalGreater = employeeRepository.findBySalaryGreaterThan(Salary);
-		return getEmpSalGreater;
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeByDeptAndGender(String dept, String gender) {
+		return employeeRepository.findByDeptAndGender(dept, gender).stream().map(employeeMapper::toResponseDTO).toList();
 	}
-	
-	public List<Employee> getEmployeeSalaryLessThan(double Salary){
-		List<Employee> getEmpSalLess = employeeRepository.findBySalaryLessThan(Salary);
-		return getEmpSalLess;
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeByDeptOrGender(String dept, String gender) {
+		return employeeRepository.findByDeptOrGender(dept, gender).stream().map(employeeMapper::toResponseDTO).toList();
 	}
-	
-	
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeSalaryBetween(double minSalary, double maxSalary) {
+		if (minSalary > maxSalary) {
+			throw new IllegalArgumentException("minSalary cannot be greater than maxSalary");
+		}
+		return employeeRepository.findBySalaryBetween(minSalary, maxSalary)
+				.stream().map(employeeMapper::toResponseDTO).toList();
+	}
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeSalaryGreaterThan(double salary) {
+		return employeeRepository.findBySalaryGreaterThan(salary).stream().map(employeeMapper::toResponseDTO).toList();
+	}
+
+	@Transactional(readOnly = true)
+	public List<EmployeeResponseDTO> getEmployeeSalaryLessThan(double salary) {
+		return employeeRepository.findBySalaryLessThan(salary).stream().map(employeeMapper::toResponseDTO).toList();
+	}
+
+	@Transactional(readOnly = true)
+	public Page<EmployeeResponseDTO> searchEmployees(String dept, String gender, Pageable pageable) {
+		Page<Employee> page;
+		if (dept != null && gender != null) {
+			page = employeeRepository.findByDeptAndGender(dept, gender, pageable);
+		} else if (dept != null) {
+			page = employeeRepository.findByDept(dept, pageable);
+		} else if (gender != null) {
+			page = employeeRepository.findByGender(gender, pageable);
+		} else {
+			page = employeeRepository.findAll(pageable);
+		}
+		return page.map(employeeMapper::toResponseDTO);
+	}
+
+	@Transactional
+	@Caching(put = {
+			@CachePut(value = "employeeById", key = "#id")
+	}, evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
+	public EmployeeResponseDTO updateEmployeeById(Long id, EmployeeRequestDTO request) {
+		Employee existing = employeeRepository.findById(id)
+				.orElseThrow(() -> new ResourceNotFoundException("Employee with id " + id + " not found"));
+
+		verifyVersion(existing, request.getVersion());
+
+		if (!existing.getEmail().equalsIgnoreCase(request.getEmail())
+				&& employeeRepository.existsByEmail(request.getEmail())) {
+			throw new DuplicateResourceException("Employee with email '" + request.getEmail() + "' already exists");
+		}
+
+		existing.setName(request.getName());
+		existing.setSalary(request.getSalary());
+		existing.setDept(request.getDept());
+		existing.setGender(request.getGender());
+		existing.setEmail(request.getEmail());
+
+		Employee updated = employeeRepository.saveAndFlush(existing);
+		log.info("Updated employee id={} version={}", updated.getId(), updated.getVersion());
+		return employeeMapper.toResponseDTO(updated);
+	}
+
+	@Transactional
+	@Caching(put = {
+			@CachePut(value = "employeeById", key = "#id")
+	}, evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
+	public EmployeeResponseDTO partialUpdateEmployee(Long id, EmployeePatchDTO patch) {
+		Employee existing = employeeRepository.findById(id)
+				.orElseThrow(() -> new ResourceNotFoundException("Employee with id " + id + " not found"));
+
+		verifyVersion(existing, patch.getVersion());
+
+		if (patch.getName() != null) {
+			existing.setName(patch.getName());
+		}
+		if (patch.getSalary() != null) {
+			existing.setSalary(patch.getSalary());
+		}
+		if (patch.getDept() != null) {
+			existing.setDept(patch.getDept());
+		}
+		if (patch.getGender() != null) {
+			existing.setGender(patch.getGender());
+		}
+		if (patch.getEmail() != null) {
+			if (!existing.getEmail().equalsIgnoreCase(patch.getEmail())
+					&& employeeRepository.existsByEmail(patch.getEmail())) {
+				throw new DuplicateResourceException("Employee with email '" + patch.getEmail() + "' already exists");
+			}
+			existing.setEmail(patch.getEmail());
+		}
+
+		Employee updated = employeeRepository.saveAndFlush(existing);
+		log.info("Partially updated employee id={} version={}", updated.getId(), updated.getVersion());
+		return employeeMapper.toResponseDTO(updated);
+	}
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeById", key = "#id"),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
 	public void deleteById(Long id) {
+		if (!employeeRepository.existsById(id)) {
+			throw new ResourceNotFoundException("Employee with id " + id + " not found");
+		}
 		employeeRepository.deleteById(id);
+		log.info("Deleted employee id={}", id);
 	}
-	
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeById", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", key = "#email")
+	})
 	public void deleteByEmail(String email) {
+		if (!employeeRepository.existsByEmail(email)) {
+			throw new ResourceNotFoundException("Employee with email '" + email + "' not found");
+		}
 		employeeRepository.deleteByEmail(email);
+		log.info("Deleted employee email={}", email);
 	}
-	
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeById", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
 	public void deleteEmployeeByDept(String dept) {
 		employeeRepository.deleteByDept(dept);
+		log.info("Deleted employees in dept={}", dept);
 	}
-	
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeById", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
 	public void deleteByDeptAndGender(String dept, String gender) {
 		employeeRepository.deleteByDeptAndGender(dept, gender);
+		log.info("Deleted employees in dept={} gender={}", dept, gender);
 	}
-	
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeById", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
 	public void deleteByEmployeeSalaryLessThan(double salary) {
 		employeeRepository.deleteBySalaryLessThan(salary);
+		log.info("Deleted employees with salary < {}", salary);
 	}
-	
+
+	@Transactional
+	@Caching(evict = {
+			@CacheEvict(value = "employees", allEntries = true),
+			@CacheEvict(value = "employeeById", allEntries = true),
+			@CacheEvict(value = "employeeByEmail", allEntries = true)
+	})
 	public void deleteByEmployeeSalaryGreaterThan(double salary) {
 		employeeRepository.deleteBySalaryGreaterThan(salary);
+		log.info("Deleted employees with salary > {}", salary);
 	}
-	
-	public Employee updateEmployeeById(Long id, Employee employee) {
-		Optional<Employee> optionalEmp = employeeRepository.findById(id);
-		if(optionalEmp.isPresent()) {
-			Employee emp = optionalEmp.get();
-			emp.setName(employee.getName());
-			emp.setSalary(employee.getSalary());
-			emp.setDept(employee.getDept());
-			emp.setEmail(employee.getEmail());
-			emp.setGender(employee.getGender());
-			
-			return employeeRepository.save(emp);
-		}else {
-			throw new ResourceNotFoundException("employee with id"+ id + " not found"); 
-		}
-	}
-	public Employee partialUpdateEmployee(Long id, Map<String, Object> newEmployee) {
-		Optional<Employee> optEmp = employeeRepository.findById(id);
-		
-		if(optEmp.isPresent()) {
-			Employee existingEmp = optEmp.get();
-			if(newEmployee.containsKey("name")) {
-				existingEmp.setName((String) newEmployee.get("name"));
-			}
-			if(newEmployee.containsKey("salary")) {
-				existingEmp.setSalary((Double) newEmployee.get("salary"));
-			}
-			
-			if(newEmployee.containsKey("dept")) {
-				existingEmp.setDept((String) newEmployee.get("dept"));
-			}
-			
-			if(newEmployee.containsKey("gender")) {
-				existingEmp.setEmail((String) newEmployee.get("gender"));
-			}
-			
-			if(newEmployee.containsKey("email")) {
-				existingEmp.setEmail((String) newEmployee.get("email"));
-			}
-			
-			return employeeRepository.save(existingEmp);
-		}else {
-			throw new ResourceNotFoundException("Employee with ID " + id + " not found");
+
+	private void verifyVersion(Employee existing, Long expectedVersion) {
+		if (expectedVersion != null && !expectedVersion.equals(existing.getVersion())) {
+			throw new ObjectOptimisticLockingFailureException(Employee.class, existing.getId());
 		}
 	}
 }

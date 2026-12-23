@@ -1,15 +1,19 @@
 package com.spring.controller;
-import java.time.LocalDateTime;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
 
-import org.springframework.beans.factory.annotation.Autowired;
+import static org.springframework.hateoas.server.mvc.WebMvcLinkBuilder.linkTo;
+import static org.springframework.hateoas.server.mvc.WebMvcLinkBuilder.methodOn;
+
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.web.PageableDefault;
 import org.springframework.hateoas.EntityModel;
-import org.springframework.hateoas.server.mvc.WebMvcLinkBuilder;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
+import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
@@ -17,273 +21,273 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import com.spring.apierrorresponse.APIErrorResponse;
-import com.spring.entity.Employee;
-import com.spring.repository.EmployeeRepository;
+import com.spring.dto.EmployeePatchDTO;
+import com.spring.dto.EmployeeRequestDTO;
+import com.spring.dto.EmployeeResponseDTO;
 import com.spring.service.EmployeeService;
+import com.spring.service.IdempotencyService;
+import com.spring.service.IdempotencyService.IdempotentResult;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotEmpty;
+import lombok.RequiredArgsConstructor;
 
+@Validated
 @RestController
+@RequestMapping("/api/v1/employees")
+@RequiredArgsConstructor
+@Tag(name = "Employees v1", description = "Employee CRUD, filtering, and pagination API (v1)")
 public class EmployeeController {
 
-    private final EmployeeRepository employeeRepository;
-	
-	@Autowired
-	EmployeeService employeeService;
+	private static final String API_VERSION = "v1";
+	private static final CacheControl READ_CACHE_CONTROL = CacheControl.maxAge(30, TimeUnit.SECONDS).cachePrivate();
 
-    EmployeeController(EmployeeRepository employeeRepository) {
-        this.employeeRepository = employeeRepository;
-    }
-	
-//	@PostMapping("/employees")
-//	public ResponseEntity<Employee> saveEmployeeData(@Valid @RequestBody Employee employee){
-//		
-//		Employee emp = employeeService.saveEmployeeData(employee);
-//		return ResponseEntity.status(HttpStatus.CREATED)
-//				             .header("info", "employee data created suceessfully")
-//				             .body(emp);
-//	}
-//	
-    
-    @PostMapping("/saveemployee")
-	public ResponseEntity<EntityModel<Employee>> saveEmp(@Valid @RequestBody Employee emp) {
-    	Employee employee = employeeService.saveEmployeeData(emp);
-			EntityModel<Employee> entity=EntityModel.of(employee);
-			entity.add(WebMvcLinkBuilder.linkTo(WebMvcLinkBuilder.methodOn(EmployeeController.class).getEmployeeById(employee.getId())).withSelfRel());
-//	    // Add self link
-//	    Link selfLink = linkTo(methodOn(EmpController.class).getById(employee.getId())).withSelfRel();
-//	    employee.add(selfLink);
-//	    
-//	    Link getbygmail = linkTo(methodOn(EmpController.class).getEmployeeByEmail(employee.getEmail())).withSelfRel();
-//	    employee.add(getbygmail);
-//
-//	    // Optional: Add a link to get all employees
-//	    Link allEmpsLink = linkTo(methodOn(EmpController.class).getAllEmployee()).withRel("all-employees");
-//	    employee.add(allEmpsLink);
+	private final EmployeeService employeeService;
+	private final IdempotencyService idempotencyService;
 
-	    return ResponseEntity.status(HttpStatus.CREATED)
-	            .header("info", "data saved Successfully")
-	            .body(entity);
-	       }
-	@PostMapping("/employees/bulk")
-	public ResponseEntity<List<Employee>> saveAllEmployeeData(@RequestBody List<Employee> employees){
-		List<Employee> emps = employeeService.saveAllEmployeeData(employees);
+	@PostMapping
+	@Operation(summary = "Create an employee (supports Idempotency-Key header)")
+	public ResponseEntity<EntityModel<EmployeeResponseDTO>> createEmployee(
+			@Valid @RequestBody EmployeeRequestDTO request,
+			@RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+
+		IdempotentResult<EmployeeResponseDTO> result = idempotencyService.execute(
+				idempotencyKey,
+				request,
+				EmployeeResponseDTO.class,
+				() -> employeeService.saveEmployeeData(request));
+
+		EmployeeResponseDTO created = result.body();
+		EntityModel<EmployeeResponseDTO> model = toHateoasModel(created);
+
 		return ResponseEntity.status(HttpStatus.CREATED)
-							 .header("info", "Employee Data Created Successfully")
-							 .body(emps);
+				.header("X-API-Version", API_VERSION)
+				.header("X-Idempotent-Replayed", String.valueOf(result.replayed()))
+				.body(model);
 	}
-	
-	@GetMapping("/employees")
-	public List<Employee> getAllEmployeesData(){
-		List<Employee> empsData = employeeService.getAllEmployeeData();
-		return empsData;
+
+	@PostMapping("/bulk")
+	@Operation(summary = "Bulk create employees")
+	public ResponseEntity<List<EmployeeResponseDTO>> saveAllEmployeeData(
+			@RequestBody @NotEmpty(message = "Employee list must not be empty") List<@Valid EmployeeRequestDTO> employees) {
+		List<EmployeeResponseDTO> saved = employeeService.saveAllEmployeeData(employees);
+		return ResponseEntity.status(HttpStatus.CREATED)
+				.header("X-API-Version", API_VERSION)
+				.body(saved);
 	}
-	
-	@GetMapping("/employees/{id}")
-	public ResponseEntity<?> getEmployeeById(@PathVariable("id") Long id){
-		Optional<Employee> optionalEmp = employeeService.getEmployeeById(id);
-		if(optionalEmp.isPresent()) {
-			Employee emp = optionalEmp.get();
-			return ResponseEntity.status(HttpStatus.OK)
-							     .header("Info", "Data Retrieved Successfully")
-							     .body(emp);
-		}
-		else {
-			APIErrorResponse apiErrorResponse = new APIErrorResponse();
-			apiErrorResponse.setTimeStamp(LocalDateTime.now());
-			apiErrorResponse.setStatusCode(HttpStatus.NOT_FOUND.value());
-			apiErrorResponse.setErrorMessage("data is not available with given id..." + id);
-			
-			return ResponseEntity.status(HttpStatus.NOT_FOUND)
-								 .header("info", "Data Not Found")
-								 .body(apiErrorResponse);
-		}
+
+	@GetMapping
+	@Operation(summary = "Get paginated and sorted list of employees")
+	public ResponseEntity<Page<EmployeeResponseDTO>> getAllEmployees(
+			@PageableDefault(size = 10, sort = "id") Pageable pageable) {
+		Page<EmployeeResponseDTO> page = employeeService.getAllEmployeeData(pageable);
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(page);
 	}
-	
-	
-	@GetMapping("/employees/name/{name}")
-	public ResponseEntity<?> getEmployeeByName(@PathVariable("name") String name){
-		List<Employee> optionalEmpName = employeeService.getEmployeeByName(name);
-		return ResponseEntity.status(HttpStatus.OK)
-							 .header("Info", "data retrieved successfull")
-							 .body(optionalEmpName);
-		
+
+	@GetMapping("/{id}")
+	@Operation(summary = "Get employee by ID (with HATEOAS links and ETag caching)")
+	public ResponseEntity<EntityModel<EmployeeResponseDTO>> getEmployeeById(@PathVariable("id") Long id) {
+		EmployeeResponseDTO employee = employeeService.getEmployeeById(id);
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(toHateoasModel(employee));
 	}
-	
-	@GetMapping("/employees/email/{email}")
-	public ResponseEntity<?> getEmployeeByEmail(@PathVariable("email") String email){
-		Optional<Employee> optEmpEmail = employeeService.getEmployeeByEmail(email);
-		if(optEmpEmail.isPresent()) {
-			Employee empEmail = optEmpEmail.get();
-			return ResponseEntity.status(HttpStatus.OK)
-					 .header("info", "data retrieved successfully")
-					 .body(empEmail);
-		}else {
-			APIErrorResponse apiErrorResponse = new APIErrorResponse();
-			apiErrorResponse.setTimeStamp(LocalDateTime.now());
-			apiErrorResponse.setStatusCode(HttpStatus.NOT_FOUND.value());
-			apiErrorResponse.setErrorMessage("data not available" + email);
-			
-			return ResponseEntity.status(HttpStatus.NOT_FOUND)
-								 .header("info", "email not found")
-								 .body(apiErrorResponse);
-		}
+
+	@GetMapping("/name/{name}")
+	@Operation(summary = "Find employees by exact name")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmployeeByName(@PathVariable("name") String name) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeByName(name));
 	}
-	
-	@GetMapping("/employees/filter-by-dept")
-	public ResponseEntity<List<Employee>> getEmployeeByDept(@RequestParam("dept") String dept){
-		List<Employee> empDept = employeeService.getEmployeeByDept(dept);
-		return ResponseEntity.status(HttpStatus.OK)
-							 .header("info", "Data retrieved successfully")
-							 .body(empDept);
+
+	@GetMapping("/email/{email}")
+	@Operation(summary = "Find employee by email")
+	public ResponseEntity<EmployeeResponseDTO> getEmployeeByEmail(@PathVariable("email") String email) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeByEmail(email));
 	}
-	
-	@GetMapping("/employees/filter-by-gender")
-	public ResponseEntity<List<Employee>> getEmployeeByGender(@RequestParam("gender") String gender){
-		List<Employee> empGender = employeeService.getEmployeeGender(gender);
-		return ResponseEntity.status(HttpStatus.OK)
-							 .header("info", "Data retrieved successfully")
-							 .body(empGender);
-	}
-	
-	@GetMapping("/employees/filter-and")
-	public ResponseEntity<List<Employee>> getEmpByDeptAndGender(@RequestParam("dept") String dept, @RequestParam("gender") String gender){
-		List<Employee> empDeptAndGender = employeeService.getEmployeeByDeptAndGender(dept, gender);
-		return ResponseEntity.status(HttpStatus.OK)
-							 .header("info", "data retrived successfully")
-							 .body(empDeptAndGender);
-	}
-	
-	@GetMapping("/employees/filter-or")
-	public ResponseEntity<List<Employee>> getEmpByDeptOrGender(@RequestParam("dept") String dept, @RequestParam("gender") String gender){
-		List<Employee> empDeptOrGender = employeeService.getEmployeeByDeptOrGender(dept, gender);
-		return ResponseEntity.status(HttpStatus.OK)
-							 .header("info", "data retrived successfully")
-							 .body(empDeptOrGender);
-	}
-	
-	@GetMapping("/employees/salary-range")
-	public ResponseEntity<List<Employee>> getEmployeeSalaryMinMax(@RequestParam("minSalary") double minSalary, @RequestParam("maxSalary") double maxSalary){
-		List<Employee> getEmpSalMinMax = employeeService.getEmployeeMaxMin(minSalary, maxSalary);
-		return ResponseEntity.status(HttpStatus.OK)
-							 .header("info", "data retrived successfully")
-							 .body(getEmpSalMinMax);
-	}
-	
-	
-	@GetMapping("/employees/salary-max")
-	public ResponseEntity<List<Employee>> getEmployeesWithSalaryGreaterThan(@RequestParam("salary") double salary) {
-	    List<Employee> employeesSalGreater = employeeService.getEmployeeSalaryGreaterThan(salary);
-	    return ResponseEntity.status(HttpStatus.OK)
-	                         .header("info", "Employees with salary greater than " + salary + " retrieved successfully")
-	                         .body(employeesSalGreater);
-	}
-	
-	
-	@GetMapping("/employees/salary-min")
-	public ResponseEntity<List<Employee>> getEmployeesWithSalaryLessThan(@RequestParam("salary") double salary) {
-	    List<Employee> employeesSalLess = employeeService.getEmployeeSalaryLessThan(salary);
-	    return ResponseEntity.status(HttpStatus.OK)
-	                         .header("info", "Employees with salary less than " + salary + " retrieved successfully")
-	                         .body(employeesSalLess);
-	}
-	
-	@DeleteMapping("/employees/{id}")
-	public ResponseEntity<?> deleteEmpById(@PathVariable("id") Long Id){
-	    employeeService.deleteById(Id);
-	    return ResponseEntity.status(HttpStatus.NO_CONTENT)
-	                         .header("info", "data not found")
-	                         .build();
-	}
-	
-	
-	@DeleteMapping("/employees/email/{email}")
-	public ResponseEntity<?> deleteEmpByEmail(@PathVariable("email") String email){
-		employeeService.deleteByEmail(email);
-		return ResponseEntity.status(HttpStatus.NO_CONTENT)
-							 .header("info", "email not found")
-							 .build();
-	}
-	
-	@DeleteMapping("/employees/del-by-dept")
-	public ResponseEntity<?> deleteEmpByDept(@RequestParam("dept") String dept){
-		employeeService.deleteEmployeeByDept(dept);
-		return ResponseEntity.status(HttpStatus.NO_CONTENT)
-							 .header("info", "Dept not found")
-							 .build();
-						
-	}
-	
-	@DeleteMapping("/employees/del-by-dept-gen")
-	public ResponseEntity<?> deleteEmpByDeptAndGender(@RequestParam("dept") String dept, @RequestParam("gender") String gender){
-		employeeService.deleteByDeptAndGender(dept, gender);
-		return ResponseEntity.status(HttpStatus.NO_CONTENT)
-							 .header("info", "Dept not found")
-							 .build();
-	}
-	
-	@DeleteMapping("/employees/del-by-maxsal")
-	public ResponseEntity<?> deleteEmployeeSalGreaterThan(@RequestParam("salary") double salary){
-		employeeService.deleteByEmployeeSalaryGreaterThan(salary);
-		return ResponseEntity.status(HttpStatus.NO_CONTENT)
-							 .header("info", "Dept not found")
-							 .build();
-	}
-	
-	@DeleteMapping("/employees/del-by-sal")
-	public ResponseEntity<?> deleteEmployeeSalLess(@RequestParam("salary") double salary){
-		employeeService.deleteByEmployeeSalaryLessThan(salary);
-		return ResponseEntity.status(HttpStatus.NO_CONTENT)
-							 .header("info", "Dept not found")
-							 .build();
-	}
-	
-	@PutMapping("/employees/employeeupdate/{id}")
-	public ResponseEntity<?> updateEmployeeById(@PathVariable("id") Long id, @RequestBody Employee newEmployee){
-		Employee updateEmployee = employeeService.updateEmployeeById(id, newEmployee);
-		return ResponseEntity.status(HttpStatus.OK)
-						     .header("info", "data retrived successfully")
-						     .body(updateEmployee);
-	}
-	
-	@PatchMapping("/employees/employeepartialupdate/{id}")
-	public ResponseEntity<?> partialUpdateEmployeeById(@PathVariable("id") Long id, @RequestBody Map<String, Object> newEmployee){
-		Employee partialUpdateEmp = employeeService.partialUpdateEmployee(id, newEmployee);
-		return ResponseEntity.status(HttpStatus.OK)
-							 .header("info", "Data updated sucessfully")
-							 .body(partialUpdateEmp);
-	}
-	@GetMapping("employees/search")
-	public ResponseEntity<List<Employee>> saveEmployee(
+
+	@GetMapping("/search")
+	@Operation(summary = "Search employees by optional department and/or gender with pagination")
+	public ResponseEntity<Page<EmployeeResponseDTO>> searchEmployees(
 			@RequestParam(required = false) String dept,
-			@RequestParam(required = false) String gender)
-	{
-		List<Employee> employees;
-		if(dept!=null && gender!=null)
-		{
-			employees = employeeService.getEmployeeByDeptAndGender(dept,gender);
-		}
-		else if(dept!=null)
-		{
-			employees = employeeService.getEmployeeByDept(dept);
-		}
-		else if(gender!=null)
-		{
-			employees = employeeService.getEmployeeGender(gender);
-			
-		}
-		else
-		{
-			employees = employeeService.getAllEmployeeData();
-			
-		}
-		return ResponseEntity.status(HttpStatus.OK)
-							.header("info","data retrieved successfully")
-							.body(employees);
+			@RequestParam(required = false) String gender,
+			@PageableDefault(size = 10, sort = "id") Pageable pageable) {
+		Page<EmployeeResponseDTO> page = employeeService.searchEmployees(dept, gender, pageable);
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(page);
 	}
-	
+
+	@GetMapping("/filter-by-dept")
+	@Operation(summary = "Filter employees by department")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmployeeByDept(@RequestParam("dept") String dept) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeByDept(dept));
+	}
+
+	@GetMapping("/filter-by-gender")
+	@Operation(summary = "Filter employees by gender")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmployeeByGender(@RequestParam("gender") String gender) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeGender(gender));
+	}
+
+	@GetMapping("/filter-and")
+	@Operation(summary = "Filter employees by department AND gender")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmpByDeptAndGender(
+			@RequestParam("dept") String dept,
+			@RequestParam("gender") String gender) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeByDeptAndGender(dept, gender));
+	}
+
+	@GetMapping("/filter-or")
+	@Operation(summary = "Filter employees by department OR gender")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmpByDeptOrGender(
+			@RequestParam("dept") String dept,
+			@RequestParam("gender") String gender) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeByDeptOrGender(dept, gender));
+	}
+
+	@GetMapping("/salary-range")
+	@Operation(summary = "Filter employees within a salary range")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmployeeSalaryRange(
+			@RequestParam("minSalary") double minSalary,
+			@RequestParam("maxSalary") double maxSalary) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeSalaryBetween(minSalary, maxSalary));
+	}
+
+	@GetMapping("/salary-max")
+	@Operation(summary = "Filter employees with salary greater than threshold")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmployeesWithSalaryGreaterThan(
+			@RequestParam("salary") double salary) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeSalaryGreaterThan(salary));
+	}
+
+	@GetMapping("/salary-min")
+	@Operation(summary = "Filter employees with salary less than threshold")
+	public ResponseEntity<List<EmployeeResponseDTO>> getEmployeesWithSalaryLessThan(
+			@RequestParam("salary") double salary) {
+		return ResponseEntity.ok()
+				.cacheControl(READ_CACHE_CONTROL)
+				.header("X-API-Version", API_VERSION)
+				.body(employeeService.getEmployeeSalaryLessThan(salary));
+	}
+
+	@PutMapping("/{id}")
+	@Operation(summary = "Fully update an employee by ID (supports optimistic locking via version)")
+	public ResponseEntity<EmployeeResponseDTO> updateEmployeeById(
+			@PathVariable("id") Long id,
+			@Valid @RequestBody EmployeeRequestDTO request) {
+		EmployeeResponseDTO updated = employeeService.updateEmployeeById(id, request);
+		return ResponseEntity.ok()
+				.header("X-API-Version", API_VERSION)
+				.body(updated);
+	}
+
+	@PatchMapping("/{id}")
+	@Operation(summary = "Partially update an employee by ID (supports optimistic locking via version)")
+	public ResponseEntity<EmployeeResponseDTO> partialUpdateEmployeeById(
+			@PathVariable("id") Long id,
+			@Valid @RequestBody EmployeePatchDTO patch) {
+		EmployeeResponseDTO updated = employeeService.partialUpdateEmployee(id, patch);
+		return ResponseEntity.ok()
+				.header("X-API-Version", API_VERSION)
+				.body(updated);
+	}
+
+	@DeleteMapping("/{id}")
+	@Operation(summary = "Delete employee by ID")
+	public ResponseEntity<Void> deleteEmpById(@PathVariable("id") Long id) {
+		employeeService.deleteById(id);
+		return ResponseEntity.noContent()
+				.header("X-API-Version", API_VERSION)
+				.build();
+	}
+
+	@DeleteMapping("/email/{email}")
+	@Operation(summary = "Delete employee by email")
+	public ResponseEntity<Void> deleteEmpByEmail(@PathVariable("email") String email) {
+		employeeService.deleteByEmail(email);
+		return ResponseEntity.noContent()
+				.header("X-API-Version", API_VERSION)
+				.build();
+	}
+
+	@DeleteMapping("/by-dept")
+	@Operation(summary = "Delete employees by department")
+	public ResponseEntity<Void> deleteEmpByDept(@RequestParam("dept") String dept) {
+		employeeService.deleteEmployeeByDept(dept);
+		return ResponseEntity.noContent()
+				.header("X-API-Version", API_VERSION)
+				.build();
+	}
+
+	@DeleteMapping("/by-dept-and-gender")
+	@Operation(summary = "Delete employees by department and gender")
+	public ResponseEntity<Void> deleteEmpByDeptAndGender(
+			@RequestParam("dept") String dept,
+			@RequestParam("gender") String gender) {
+		employeeService.deleteByDeptAndGender(dept, gender);
+		return ResponseEntity.noContent()
+				.header("X-API-Version", API_VERSION)
+				.build();
+	}
+
+	@DeleteMapping("/salary-greater-than")
+	@Operation(summary = "Delete employees with salary greater than threshold")
+	public ResponseEntity<Void> deleteEmployeeSalGreaterThan(@RequestParam("salary") double salary) {
+		employeeService.deleteByEmployeeSalaryGreaterThan(salary);
+		return ResponseEntity.noContent()
+				.header("X-API-Version", API_VERSION)
+				.build();
+	}
+
+	@DeleteMapping("/salary-less-than")
+	@Operation(summary = "Delete employees with salary less than threshold")
+	public ResponseEntity<Void> deleteEmployeeSalLessThan(@RequestParam("salary") double salary) {
+		employeeService.deleteByEmployeeSalaryLessThan(salary);
+		return ResponseEntity.noContent()
+				.header("X-API-Version", API_VERSION)
+				.build();
+	}
+
+	private EntityModel<EmployeeResponseDTO> toHateoasModel(EmployeeResponseDTO dto) {
+		EntityModel<EmployeeResponseDTO> model = EntityModel.of(dto);
+		model.add(linkTo(methodOn(EmployeeController.class).getEmployeeById(dto.getId())).withSelfRel());
+		model.add(linkTo(methodOn(EmployeeController.class).getAllEmployees(Pageable.unpaged())).withRel("all-employees"));
+		return model;
+	}
 }
